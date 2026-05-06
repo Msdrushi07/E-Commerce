@@ -1,0 +1,180 @@
+server:
+  port: 8080
+
+spring:
+  application:
+    name: api-gateway
+
+  data:
+    redis:
+      host: localhost
+      port: 6379
+
+  cloud:
+    gateway:
+
+      # 🔥 Global Filters (applied to all routes)
+      default-filters:
+        - AuthenticationFilter
+        - RemoveRequestHeader=Cookie
+
+      # 🔥 HTTP client timeout config
+      httpclient:
+        connect-timeout: 3000   # 3 sec
+        response-timeout: 5s    # 5 sec
+
+      routes:
+
+        # ================= USER SERVICE =================
+        - id: user-service
+          uri: http://localhost:8081
+          predicates:
+            - Path=/user/**
+          filters:
+
+            # ⚡ Rate Limiter
+            - name: RequestRateLimiter
+              args:
+                key-resolver: "#{@userKeyResolver}"
+                redis-rate-limiter.replenishRate: 10
+                redis-rate-limiter.burstCapacity: 20
+
+            # 🔁 Retry (before circuit breaker)
+            - name: Retry
+              args:
+                retries: 2
+                statuses: BAD_GATEWAY, INTERNAL_SERVER_ERROR
+                methods: GET, POST
+
+            # 🔄 Circuit Breaker
+            - name: CircuitBreaker
+              args:
+                name: userServiceCB
+                fallbackUri: forward:/fallback/user
+
+        # ================= PRODUCT SERVICE =================
+        - id: product-service
+          uri: http://localhost:8082
+          predicates:
+            - Path=/products/**
+          filters:
+            - name: RequestRateLimiter
+              args:
+                key-resolver: "#{@userKeyResolver}"
+                redis-rate-limiter.replenishRate: 20
+                redis-rate-limiter.burstCapacity: 40
+
+            - name: Retry
+              args:
+                retries: 2
+                statuses: BAD_GATEWAY, INTERNAL_SERVER_ERROR
+                methods: GET
+
+            - name: CircuitBreaker
+              args:
+                name: productServiceCB
+                fallbackUri: forward:/fallback/product
+
+        # ================= ORDER SERVICE =================
+        - id: order-service
+          uri: http://localhost:8083
+          predicates:
+            - Path=/orders/**
+          filters:
+            - name: RequestRateLimiter
+              args:
+                key-resolver: "#{@userKeyResolver}"
+                redis-rate-limiter.replenishRate: 10
+                redis-rate-limiter.burstCapacity: 20
+
+            - name: Retry
+              args:
+                retries: 2
+                statuses: BAD_GATEWAY, INTERNAL_SERVER_ERROR
+                methods: POST, GET
+
+            - name: CircuitBreaker
+              args:
+                name: orderServiceCB
+                fallbackUri: forward:/fallback/order
+
+        # ================= PAYMENT SERVICE =================
+        - id: payment-service
+          uri: http://localhost:8084
+          predicates:
+            - Path=/payments/**
+          filters:
+            - name: Retry
+              args:
+                retries: 2
+                statuses: BAD_GATEWAY, INTERNAL_SERVER_ERROR
+
+            - name: CircuitBreaker
+              args:
+                name: paymentServiceCB
+                fallbackUri: forward:/fallback/payment
+
+        # ================= NOTIFICATION SERVICE =================
+        - id: notification-service
+          uri: http://localhost:8085
+          predicates:
+            - Path=/notifications/**
+          filters:
+            - name: CircuitBreaker
+              args:
+                name: notificationServiceCB
+                fallbackUri: forward:/fallback/notification
+
+
+# ================= ROLE MAPPING =================
+app:
+  security:
+    role-mapping:
+      - path: /admin/**
+        roles: [ADMIN]
+      - path: /products/**
+        roles: [USER, ADMIN]
+      - path: /orders/**
+        roles: [USER, ADMIN]
+      - path: /payments/**
+        roles: [USER, ADMIN]
+      - path: /notifications/**
+        roles: [ADMIN]
+
+
+# ================= RESILIENCE CONFIG =================
+resilience4j:
+  circuitbreaker:
+    instances:
+      userServiceCB:
+        slidingWindowSize: 10
+        failureRateThreshold: 50
+        waitDurationInOpenState: 10s
+
+      productServiceCB:
+        slidingWindowSize: 10
+        failureRateThreshold: 50
+        waitDurationInOpenState: 10s
+
+      orderServiceCB:
+        slidingWindowSize: 10
+        failureRateThreshold: 50
+        waitDurationInOpenState: 10s
+
+      paymentServiceCB:
+        slidingWindowSize: 5
+        failureRateThreshold: 60
+        waitDurationInOpenState: 15s
+
+      notificationServiceCB:
+        slidingWindowSize: 5
+        failureRateThreshold: 70
+        waitDurationInOpenState: 20s
+
+
+# ================= LOGGING =================
+logging:
+  level:
+    org.springframework.cloud.gateway: INFO
+  pattern:
+    console: "%d{yyyy-MM-dd HH:mm:ss} [%X{X-Correlation-Id}] %-5level %logger - %msg%n"

@@ -1,0 +1,1550 @@
+What we are deploying
+
+Your API Gateway (Spring Cloud Gateway) will be:
+
+Stateless → multiple pods → behind LoadBalancer → autoscaled
+
+Namespace (good practice)
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: ecommerce
+
+api-gateway-deployment.yml
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: api-gateway
+  namespace: ecommerce
+spec:
+  replicas: 3   # baseline HA
+  selector:
+    matchLabels:
+      app: api-gateway
+  template:
+    metadata:
+      labels:
+        app: api-gateway
+    spec:
+      containers:
+        - name: api-gateway
+          image: your-dockerhub-username/api-gateway:latest
+          ports:
+            - containerPort: 8080
+
+          resources:
+            requests:
+              cpu: "200m"
+              memory: "512Mi"
+            limits:
+              cpu: "1"
+              memory: "1Gi"
+
+          env:
+            - name: SPRING_PROFILES_ACTIVE
+              value: prod
+
+          readinessProbe:
+            httpGet:
+              path: /actuator/health
+              port: 8080
+            initialDelaySeconds: 10
+            periodSeconds: 5
+
+          livenessProbe:
+            httpGet:
+              path: /actuator/health
+              port: 8080
+            initialDelaySeconds: 30
+            periodSeconds: 10
+replicas: 3 → baseline HA
+resources → prevents noisy neighbors
+readinessProbe → only route traffic when ready
+livenessProbe → restart crashed pods
+
+api-gateway-service.yml
+apiVersion: v1
+kind: Service
+metadata:
+  name: api-gateway-service
+  namespace: ecommerce
+spec:
+  type: LoadBalancer
+  selector:
+    app: api-gateway
+  ports:
+    - port: 80
+      targetPort: 8080
+
+In EKS this creates:
+ AWS Load Balancer automatically
+
+Horizontal Pod Autoscaler (HPA)
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: api-gateway-hpa
+  namespace: ecommerce
+spec:
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: api-gateway
+  minReplicas: 3
+  maxReplicas: 20
+  metrics:
+    - type: Resource
+      resource:
+        name: cpu
+        target:
+          type: Utilization
+          averageUtilization: 70
+
+Low traffic → 3 pods
+High traffic → up to 20 pods automatically
+
+Ingress (recommended instead of LB per service)
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: api-gateway-ingress
+  namespace: ecommerce
+  annotations:
+    kubernetes.io/ingress.class: alb
+    alb.ingress.kubernetes.io/scheme: internet-facing
+spec:
+  rules:
+    - http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: api-gateway-service
+                port:
+                  number: 80
+
+Why Ingress is better
+One ALB for all services
+Path-based routing
+Cost efficient
+
+Pod Disruption Budget (VERY IMPORTANT)
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: api-gateway-pdb
+  namespace: ecommerce
+spec:
+  minAvailable: 2
+  selector:
+    matchLabels:
+      app: api-gateway
+
+During node failure / upgrade:
+
+At least 2 pods must stay running
+
+ConfigMap (for config)
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: api-gateway-config
+  namespace: ecommerce
+data:
+  application.yml: |
+    server:
+      port: 8080
+
+Secrets (for sensitive data)
+apiVersion: v1
+kind: Secret
+metadata:
+  name: api-gateway-secret
+  namespace: ecommerce
+type: Opaque
+data:
+  JWT_SECRET: base64_encoded_value
+
+You now have:
+Deployment (multi pod)
+Service (exposed)
+Ingress (routing)
+HPA (autoscaling)
+PDB (availability)
+Config + Secrets
+
+
+Great—this is where things get real. Deploying User Service isn’t just “run a pod”; it’s about secure DB connectivity, scaling, and availability.
+
+We’ll assume:
+
+Spring Boot User Service
+MySQL on managed DB (recommended: Amazon RDS)
+Running on EKS
+🧠 1. Target Architecture
+User Service Pods (K8s)
+   ↓
+Kubernetes Service (ClusterIP)
+   ↓
+RDS MySQL (Multi-AZ)
+🚀 2. RDS Setup (IMPORTANT)
+
+👉 Do NOT run DB inside Kubernetes for production
+
+Recommended:
+Engine: MySQL / Aurora MySQL
+Multi-AZ: ENABLED
+Public access: ❌ disabled
+Access via VPC + Security Group
+Security Group Rule
+Allow inbound:
+Port: 3306
+Source: EKS worker node SG
+🔐 3. Kubernetes Secret (DB credentials)
+apiVersion: v1
+kind: Secret
+metadata:
+  name: user-db-secret
+  namespace: ecommerce
+type: Opaque
+data:
+  DB_USERNAME: dXNlcg==        # base64
+  DB_PASSWORD: cGFzc3dvcmQ=    # base64
+⚙️ 4. ConfigMap (DB config)
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: user-service-config
+  namespace: ecommerce
+data:
+  DB_HOST: your-rds-endpoint.amazonaws.com
+  DB_PORT: "3306"
+  DB_NAME: userdb
+
+Deployment (user-service-deployment.yml)
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: user-service
+  namespace: ecommerce
+spec:
+  replicas: 3
+  selector:
+    matchLabels:
+      app: user-service
+  template:
+    metadata:
+      labels:
+        app: user-service
+    spec:
+      containers:
+        - name: user-service
+          image: your-dockerhub-username/user-service:latest
+          ports:
+            - containerPort: 8081
+
+          env:
+            - name: DB_HOST
+              valueFrom:
+                configMapKeyRef:
+                  name: user-service-config
+                  key: DB_HOST
+
+            - name: DB_PORT
+              valueFrom:
+                configMapKeyRef:
+                  name: user-service-config
+                  key: DB_PORT
+
+            - name: DB_NAME
+              valueFrom:
+                configMapKeyRef:
+                  name: user-service-config
+                  key: DB_NAME
+
+            - name: DB_USERNAME
+              valueFrom:
+                secretKeyRef:
+                  name: user-db-secret
+                  key: DB_USERNAME
+
+            - name: DB_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: user-db-secret
+                  key: DB_PASSWORD
+
+          resources:
+            requests:
+              cpu: "200m"
+              memory: "512Mi"
+            limits:
+              cpu: "1"
+              memory: "1Gi"
+
+          readinessProbe:
+            httpGet:
+              path: /actuator/health
+              port: 8081
+            initialDelaySeconds: 10
+            periodSeconds: 5
+
+          livenessProbe:
+            httpGet:
+              path: /actuator/health
+              port: 8081
+            initialDelaySeconds: 30
+            periodSeconds: 10
+🚀 6. Service (ClusterIP)
+apiVersion: v1
+kind: Service
+metadata:
+  name: user-service
+  namespace: ecommerce
+spec:
+  type: ClusterIP
+  selector:
+    app: user-service
+  ports:
+    - port: 80
+      targetPort: 8081
+🚀 7. HPA (Autoscaling)
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: user-service-hpa
+  namespace: ecommerce
+spec:
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: user-service
+  minReplicas: 3
+  maxReplicas: 20
+  metrics:
+    - type: Resource
+      resource:
+        name: cpu
+        target:
+          type: Utilization
+          averageUtilization: 70
+🚀 8. Pod Disruption Budget
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: user-service-pdb
+  namespace: ecommerce
+spec:
+  minAvailable: 2
+  selector:
+    matchLabels:
+      app: user-service
+🧠 9. Spring Boot Config (IMPORTANT)
+
+In your application.yml:
+
+spring:
+  datasource:
+    url: jdbc:mysql://${DB_HOST}:${DB_PORT}/${DB_NAME}
+    username: ${DB_USERNAME}
+    password: ${DB_PASSWORD}
+    driver-class-name: com.mysql.cj.jdbc.Driver
+
+  jpa:
+    hibernate:
+      ddl-auto: update
+    show-sql: false
+
+roduction MUST-HAVE Improvements
+🔥 1. Connection Pooling
+
+Use HikariCP:
+
+spring:
+  datasource:
+    hikari:
+      maximum-pool-size: 20
+      minimum-idle: 5
+🔥 2. DB Scaling Strategy
+
+For your scale:
+
+Writes → Primary DB
+Reads → Read replicas
+🔥 3. Circuit Breaker for DB (optional)
+
+Protect from DB overload
+
+🔥 4. Multi-AZ (RDS)
+
+👉 Automatic failover
+
+🔥 5. Flyway / Liquibase
+
+👉 Manage schema migrations
+
+🧠 11. Final Flow
+API Gateway
+   ↓
+User Service (K8s pods)
+   ↓
+RDS MySQL (Multi-AZ)
+
+What you achieved
+
+Your User Service is now:
+
+Stateless (scalable) ✅
+Connected to managed DB ✅
+Secure (Secrets) ✅
+Auto-scaled ✅
+Highly available ✅
+⚠️ Reality Check
+
+This is production baseline, but for your scale:
+
+👉 You will later need:
+
+Read replicas
+DB sharding
+Caching layer
+🚀 Next Step (VERY IMPORTANT)
+
+Now move to:
+
+👉 Product Service (MongoDB + Redis caching)
+
+Because:
+
+Heavy read service
+Needs performance optimization
+
+If you’re ready, say:
+
+👉 “deploy product service with MongoDB + Redis”
+
+how rds will help to solve single point of failure for db
+Good question—and this is exactly where many designs quietly break.
+Short answer: RDS doesn’t magically remove SPOF unless you configure it correctly.
+
+🧠 1. Your current risk (what you had)
+Single DB instance → if it crashes → whole system down ❌
+
+👉 That is a single point of failure
+
+🚀 2. How Amazon RDS helps
+
+RDS solves this using replication + failover + automation
+
+🔥 3. Multi-AZ Deployment (MOST IMPORTANT)
+
+When you enable Multi-AZ, AWS creates:
+
+Primary DB (AZ-1)
+   ↓ (sync replication)
+Standby DB (AZ-2)
+🧠 How it works
+Writes go to Primary
+Data is synchronously replicated to Standby
+Standby is always up-to-date
+💥 If primary fails
+Primary DB crashes ❌
+
+RDS automatically:
+
+Standby → promoted to Primary ✅
+
+👉 This happens in ~30–60 seconds
+
+👉 Your app reconnects using same endpoint
+
+🎯 KEY POINT
+
+👉 You don’t change anything in your code
+👉 Same DB URL works after failover
+
+⚠️ 4. Without Multi-AZ (IMPORTANT)
+
+If you use:
+
+Single-AZ RDS ❌
+
+Then:
+
+DB crash → downtime → manual recovery ❌
+
+👉 Still a SPOF
+
+🚀 5. Read Replicas (Different purpose)
+
+RDS also provides:
+
+Primary DB
+   ↓
+Read Replica(s)
+Purpose:
+Scale reads
+NOT for failover (by default)
+For failover:
+
+You must:
+
+Promote replica manually
+OR
+Use Multi-AZ
+🧠 6. Combine both (Production)
+
+Best setup:
+
+Primary (AZ-1)
+   ↓
+Standby (AZ-2)  ← failover
+
+   ↓
+Read Replicas (AZ-3, AZ-4) ← scaling
+⚡ 7. What happens during failure
+Scenario: DB crash
+Primary fails ❌
+
+RDS:
+
+1. Detect failure
+2. Promote standby
+3. Update DNS
+4. App reconnects
+Downtime:
+~30–60 seconds
+
+👉 Acceptable in most systems
+
+🔐 8. Additional reliability features
+
+RDS gives:
+
+Automated backups
+Snapshots
+Point-in-time recovery
+Patching
+Monitoring
+⚠️ 9. Important limitation (don’t ignore)
+
+Even with Multi-AZ:
+
+Still single writer ❗
+
+👉 At high scale (like 5K orders/sec), you’ll need:
+
+Sharding
+Distributed DB
+🧠 10. Final Comparison
+❌ Your current DB
+Single instance → SPOF ❌
+✅ RDS Multi-AZ
+Primary + standby → failover → no SPOF ✅
+🎯 Final Answer
+
+RDS removes the single point of failure by maintaining a synchronous standby replica in another availability zone and automatically failing over to it when the primary instance fails.
+
+🧠 Real-world insight
+
+👉 RDS solves availability
+👉 It does NOT solve:
+
+Extreme scale
+Write bottlenecks
+🚀 Next Step
+
+Now you understand DB HA.
+
+Next important thing:
+
+👉 MongoDB + Redis deployment (Product + Cart service)
+This is where performance scaling comes in.
+
+If you’re ready, say:
+
+👉 “deploy product service with mongodb + redis cluster”
+
+where we have configured rds mysql with multi az
+Good catch—because right now, you actually haven’t configured Multi-AZ anywhere yet.
+
+What we did so far in Kubernetes:
+
+Deployment
+Service
+Secrets
+👉 That only connects your app to a DB
+
+❗ Multi-AZ is NOT configured in Kubernetes or Spring Boot
+
+🧠 Where Multi-AZ is configured
+
+👉 Multi-AZ is configured in AWS RDS itself, not in your application code.
+
+🚀 1. How you enable Multi-AZ (AWS side)
+
+You do it while creating or modifying the DB in Amazon RDS
+
+🔹 Option 1: During DB creation
+
+In AWS Console:
+
+Create Database → MySQL →
+Availability & durability →
+✔ Enable Multi-AZ deployment
+🔹 Option 2: Modify existing DB
+RDS → Databases → Select DB →
+Modify →
+Enable Multi-AZ → Apply
+🧠 What happens internally
+
+Once enabled:
+
+Primary DB (AZ-1)
+   ↓ (sync replication)
+Standby DB (AZ-2)
+
+👉 AWS manages:
+
+Replication
+Failover
+DNS switch
+🔥 Important: Your application DOES NOT change
+
+You still use:
+
+spring.datasource.url=jdbc:mysql://your-rds-endpoint:3306/userdb
+
+👉 Same endpoint even after failover
+
+🧠 How your service benefits
+
+When failure happens:
+
+Primary fails ❌
+→ AWS promotes standby
+→ Same endpoint works
+→ App reconnects automatically
+⚠️ What you need to ensure in your app
+🔹 1. Connection retry (important)
+
+Spring Boot + HikariCP should retry automatically, but you can tune:
+
+spring:
+  datasource:
+    hikari:
+      connection-timeout: 30000
+      maximum-pool-size: 20
+🔹 2. Timeout handling
+
+Your services should not crash on DB timeout
+
+🔹 3. Circuit breaker (optional advanced)
+
+Protect DB during failure
+
+🎯 Final clarity
+❌ Wrong understanding
+Multi-AZ configured in Kubernetes ❌
+✅ Correct understanding
+Multi-AZ is configured inside RDS (AWS level)
+🧠 One-line takeaway
+
+👉 Kubernetes manages compute
+👉 RDS manages database availability
+
+🚀 Next Step
+
+Now that DB HA is clear, next critical part:
+
+👉 Product Service deployment (MongoDB + Redis cluster)
+This is where performance scaling becomes real.
+
+If you’re ready, say:
+
+👉 “deploy product service with mongodb + redis cluster”
+
+so how many primary and replica it will mentain
+Good question—this is where details matter, because RDS has different modes and the answer changes based on what you choose.
+
+🧠 1. Multi-AZ (standard RDS MySQL)
+
+If you enable Multi-AZ (the common setup):
+
+Primary (Writer) → 1
+Standby (Replica) → 1
+
+👉 Total = 2 instances
+
+🔹 Architecture
+AZ-1 → Primary (handles reads + writes)
+AZ-2 → Standby (no traffic, only replication)
+🔥 Important points
+Standby is not used for reads
+It exists only for failover
+Replication is synchronous
+💥 Failure case
+Primary fails ❌
+→ Standby promoted to Primary ✅
+🧠 2. Multi-AZ DB Cluster (newer setup – recommended)
+
+AWS introduced a better model:
+
+👉 Multi-AZ DB Cluster
+
+🔹 Architecture
+1 Primary (writer)
+2 Read Replicas (readers)
+
+👉 Total = 3 instances
+
+🔥 Benefits
+Faster failover
+Read scaling
+Better performance
+💥 Failure
+Primary fails ❌
+→ One replica becomes new Primary ✅
+🧠 3. Read Replicas (optional scaling)
+
+You can also add extra replicas:
+
+Primary → Replica1 → Replica2 → Replica3
+Purpose
+Handle read-heavy traffic
+NOT automatic failover (unless promoted)
+🎯 4. Final comparison
+Setup	Primary	Replicas	Use case
+Multi-AZ (standard)	1	1 standby	HA only
+Multi-AZ DB Cluster	1	2	HA + read scaling
+Read Replicas	1	many	read scaling
+⚠️ 5. For your system (important)
+
+You said:
+
+5K orders/sec
+
+👉 Recommended:
+
+1 Primary (writes)
+2+ replicas (reads)
+🧠 6. Key limitation
+
+Even with all this:
+
+Still only ONE writer ❗
+
+👉 At very high scale → you’ll need:
+
+Sharding
+Distributed DB
+🎯 Final Answer
+
+In standard RDS Multi-AZ, AWS maintains 1 primary and 1 standby replica. In the newer Multi-AZ DB cluster, it maintains 1 primary and 2 read replicas.
+
+🧠 Real-world insight
+
+👉 Multi-AZ = availability
+👉 Replicas = scalability
+
+🚀 Next Step
+
+Now we move to performance-heavy services:
+
+👉 Product Service with MongoDB + Redis cluster
+
+Say:
+👉 “deploy product service with mongodb + redis cluster”
+
+In our user service we have login api which is reading and validating data can we use read replica here if yes how can we do this what changes I have to do in my current implementation
+
+es—you can use read replicas for login, but do it carefully. Login is read-heavy, so replicas help, but you must avoid consistency issues.
+
+Let’s break it down clearly.
+
+🧠 1. Can login use read replica?
+
+👉 Yes, BUT with a condition
+
+Login flow:
+
+1. Read user by email
+2. Validate password
+
+👉 This is a read operation, so it can go to replica
+
+⚠️ 2. The problem (VERY IMPORTANT)
+
+After signup:
+
+User signs up → data written to primary
+Immediately logs in → read replica may not have data yet ❌
+
+👉 This is called replication lag
+
+🎯 3. Correct strategy (used in real systems)
+Operation	DB
+Signup	Primary
+Login (normal)	Replica
+Login (just after signup)	Primary
+🚀 4. How to implement in Spring Boot
+
+You need multiple data sources
+
+🔹 Step 1: Define two datasources
+spring:
+  datasource:
+    primary:
+      url: jdbc:mysql://primary-db:3306/userdb
+      username: user
+      password: pass
+
+    replica:
+      url: jdbc:mysql://replica-db:3306/userdb
+      username: user
+      password: pass
+🔹 Step 2: Create Routing DataSource
+public class RoutingDataSource extends AbstractRoutingDataSource {
+
+    private static final ThreadLocal<String> context = new ThreadLocal<>();
+
+    public static void set(String key) {
+        context.set(key);
+    }
+
+    public static void clear() {
+        context.remove();
+    }
+
+    @Override
+    protected Object determineCurrentLookupKey() {
+        return context.get();
+    }
+}
+🔹 Step 3: Configure beans
+@Bean
+public DataSource routingDataSource() {
+
+    Map<Object, Object> dataSources = new HashMap<>();
+    dataSources.put("PRIMARY", primaryDataSource());
+    dataSources.put("REPLICA", replicaDataSource());
+
+    RoutingDataSource routing = new RoutingDataSource();
+    routing.setTargetDataSources(dataSources);
+    routing.setDefaultTargetDataSource(primaryDataSource());
+
+    return routing;
+}
+🔥 Step 4: Switch datasource dynamically
+For login (read → replica)
+@Override
+public String login(UserRequest request) {
+
+    try {
+        RoutingDataSource.set("REPLICA");
+
+        User user = userRepo.findByEmail(request.getEmail());
+
+        if (user == null ||
+            !passwordEncoder.matches(request.getPassword(), user.getPassword())) {
+            throw new RuntimeException("Invalid credentials");
+        }
+
+        return "Login successful";
+
+    } finally {
+        RoutingDataSource.clear();
+    }
+}
+For signup (write → primary)
+@Override
+public String signup(UserDto dto) {
+
+    RoutingDataSource.set("PRIMARY");
+
+    // save logic
+}
+⚠️ 5. Handle replication lag (IMPORTANT)
+Option 1: Force primary for login after signup
+After signup → mark user → next login use primary
+Option 2: Retry logic
+Login fails → retry on primary
+Example fallback
+User user = userRepo.findByEmail(email);
+
+if (user == null) {
+    RoutingDataSource.set("PRIMARY");
+    user = userRepo.findByEmail(email);
+}
+🧠 6. Simpler alternative (practical approach)
+
+Instead of complex routing:
+
+👉 Use:
+
+Primary DB for User Service
+Replicas for Product Service (heavy reads)
+
+👉 Why?
+
+Login traffic is manageable compared to product browsing
+🎯 7. When you SHOULD use replicas
+
+Use replicas for:
+
+Product listing
+Search
+Analytics
+Reporting
+⚠️ 8. When to avoid replicas
+
+Avoid for:
+
+Authentication (sensitive)
+Payments
+Order creation
+🧠 Final Recommendation
+
+👉 For your current system:
+
+Use primary DB for user service (simpler + safe)
+Use replicas later if login traffic becomes huge
+🎯 Final Answer
+
+Yes, login can use read replicas, but due to replication lag you must implement routing logic and fallback to primary when needed.
+
+🚀 Next Step
+
+Now we move to:
+
+👉 Product Service with MongoDB + Redis cluster (major performance boost)
+
+Say:
+👉 “deploy product service with mongodb + redis cluster”
+
+Initially when I deployed my application I have used config like spring:
+  datasource:
+    url: jdbc:mysql://${DB_HOST}:${DB_PORT}/${DB_NAME}
+    username: ${DB_USERNAME}
+    password: ${DB_PASSWORD}
+    driver-class-name: com.mysql.cj.jdbc.Driver
+
+  jpa:
+    hibernate:
+      ddl-auto: update
+    show-sql: false   but later you have changed this to spring:
+  datasource:
+    primary:
+      url: jdbc:mysql://primary-db:3306/userdb
+      username: user
+      password: pass
+
+    replica:
+      url: jdbc:mysql://replica-db:3306/userdb
+      username: user
+      password: pass   can you explain this I did not understood this config
+
+ood question—this confusion is totally normal because you’ve moved from a simple setup → advanced scaling setup.
+
+Let’s clear it step by step.
+
+🧠 1. Your ORIGINAL config (simple, correct)
+spring:
+  datasource:
+    url: jdbc:mysql://${DB_HOST}:${DB_PORT}/${DB_NAME}
+    username: ${DB_USERNAME}
+    password: ${DB_PASSWORD}
+
+👉 This means:
+
+Your app connects to ONE database
+🔹 What happens internally
+User Service → DB (single connection)
+
+👉 All operations:
+
+Signup → DB
+Login → DB
+Read → DB
+✅ This is PERFECT for:
+Initial deployment
+Small/medium scale
+Simpler architecture
+🚀 2. Why we introduced new config
+
+Later we discussed:
+
+spring:
+  datasource:
+    primary:
+    replica:
+
+👉 This is for scaling + performance
+
+🧠 3. What this NEW config means
+spring:
+  datasource:
+    primary:
+      url: jdbc:mysql://primary-db:3306/userdb
+
+    replica:
+      url: jdbc:mysql://replica-db:3306/userdb
+
+👉 Now you have:
+
+TWO databases
+🔹 Architecture becomes
+User Service
+   ↓
+   ├── Primary DB (writes)
+   └── Replica DB (reads)
+⚠️ 4. Important: Spring Boot does NOT understand this automatically
+
+👉 This is the key point you missed
+
+Spring Boot expects:
+
+spring.datasource.url
+
+👉 It does NOT know what primary and replica mean
+
+🚨 So what happens if you just write that config?
+
+👉 Your app will FAIL to start ❌
+
+🧠 5. What is actually required
+
+When you define:
+
+primary
+replica
+
+👉 You must manually:
+
+Create 2 DataSources
+Create RoutingDataSource
+Tell Spring when to use which
+🔥 6. Conceptual difference
+✅ Simple setup (what you had)
+One DB → one connection → simple
+🚀 Advanced setup (what I showed)
+Multiple DBs → dynamic routing → complex but scalable
+🧠 7. Why we even need this?
+
+Because:
+
+Writes → heavy operations → Primary
+Reads → high traffic → Replica
+Example:
+Login → read → Replica
+Signup → write → Primary
+⚠️ 8. But here's the reality (important advice)
+
+For YOUR system right now:
+
+👉 You DO NOT need this yet
+
+Why?
+Login traffic is not extreme
+Complexity is high
+Risk (replication lag) exists
+🎯 9. What YOU should do now
+
+Stick with your original config:
+
+spring:
+  datasource:
+    url: jdbc:mysql://${DB_HOST}:${DB_PORT}/${DB_NAME}
+
+👉 And let RDS handle:
+
+Multi-AZ
+Failover
+🚀 10. When to move to replica setup?
+
+Only when:
+
+Login requests → extremely high (10K+ RPS)
+🧠 11. Clean summary
+🔹 Your config
+Single datasource → simple → correct for now ✅
+🔹 New config
+Multiple datasource → requires custom code → advanced scaling
+🎯 Final Answer
+
+The new primary/replica config is not automatically supported by Spring Boot—it is used in advanced setups where you manually configure multiple data sources and route queries between them for scalability.
+
+🧠 My recommendation (important)
+
+👉 Don’t over-engineer early
+👉 Keep:
+
+Single datasource + RDS Multi-AZ
+
+👉 Scale later when needed
+
+🚀 Next Step
+
+Now you’re ready for:
+
+👉 Product Service (MongoDB + Redis cluster)
+This is where scaling really matters
+
+Say:
+👉 “deploy product service with mongodb + redis cluster”
+
+product service
+
+Great—this is where your system starts to scale for real. Product Service is read-heavy, so we’ll design it for low latency + high throughput using:
+
+MongoDB (primary data store)
+Redis (cache)
+Kubernetes on EKS (autoscaling + HA)
+
+We’ll deploy three things:
+
+Product Service (stateless pods)
+MongoDB (stateful, replicated)
+Redis (cache cluster)
+🧠 1) Target Architecture
+API Gateway
+   ↓
+Product Service (K8s pods, autoscaled)
+   ↓
+Redis (cache) → MongoDB (source of truth)
+
+Flow:
+
+GET product →
+  Redis hit → return fast
+  Redis miss → Mongo → cache → return
+🚀 2) MongoDB Deployment (Replica Set on K8s)
+
+In production, prefer managed MongoDB (e.g., Atlas). Below is a K8s-native setup for learning/dev.
+
+🔹 Headless Service (for stable DNS)
+apiVersion: v1
+kind: Service
+metadata:
+  name: mongodb
+  namespace: ecommerce
+spec:
+  clusterIP: None
+  selector:
+    app: mongodb
+  ports:
+    - port: 27017
+
+🔹 StatefulSet (3 replicas = HA)
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: mongodb
+  namespace: ecommerce
+spec:
+  serviceName: mongodb
+  replicas: 3
+  selector:
+    matchLabels:
+      app: mongodb
+  template:
+    metadata:
+      labels:
+        app: mongodb
+    spec:
+      containers:
+        - name: mongodb
+          image: mongo:6
+          ports:
+            - containerPort: 27017
+          volumeMounts:
+            - name: mongo-data
+              mountPath: /data/db
+  volumeClaimTemplates:
+    - metadata:
+        name: mongo-data
+      spec:
+        accessModes: ["ReadWriteOnce"]
+        resources:
+          requests:
+            storage: 10Gi
+🔹 Initialize Replica Set (one-time)
+kubectl exec -it mongodb-0 -n ecommerce -- mongosh
+rs.initiate({
+  _id: "rs0",
+  members: [
+    { _id: 0, host: "mongodb-0.mongodb:27017" },
+    { _id: 1, host: "mongodb-1.mongodb:27017" },
+    { _id: 2, host: "mongodb-2.mongodb:27017" }
+  ]
+})
+
+Redis Deployment (cache layer)
+
+For production, use Redis Cluster or managed service (ElastiCache). Here’s a simple HA-friendly baseline.
+
+🔹 Redis Deployment
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: redis
+  namespace: ecommerce
+spec:
+  replicas: 3
+  selector:
+    matchLabels:
+      app: redis
+  template:
+    metadata:
+      labels:
+        app: redis
+    spec:
+      containers:
+        - name: redis
+          image: redis:7
+          ports:
+            - containerPort: 6379
+🔹 Redis Service
+apiVersion: v1
+kind: Service
+metadata:
+  name: redis
+  namespace: ecommerce
+spec:
+  type: ClusterIP
+  selector:
+    app: redis
+  ports:
+    - port: 6379
+🚀 4) Product Service Deployment
+🔹 ConfigMap
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: product-config
+  namespace: ecommerce
+data:
+  MONGO_URI: mongodb://mongodb:27017/productdb
+  REDIS_HOST: redis
+  REDIS_PORT: "6379"
+🔹 Deployment
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: product-service
+  namespace: ecommerce
+spec:
+  replicas: 3
+  selector:
+    matchLabels:
+      app: product-service
+  template:
+    metadata:
+      labels:
+        app: product-service
+    spec:
+      containers:
+        - name: product-service
+          image: your-dockerhub/product-service:latest
+          ports:
+            - containerPort: 8082
+
+          env:
+            - name: MONGO_URI
+              valueFrom:
+                configMapKeyRef:
+                  name: product-config
+                  key: MONGO_URI
+
+            - name: REDIS_HOST
+              valueFrom:
+                configMapKeyRef:
+                  name: product-config
+                  key: REDIS_HOST
+
+            - name: REDIS_PORT
+              valueFrom:
+                configMapKeyRef:
+                  name: product-config
+                  key: REDIS_PORT
+
+          resources:
+            requests:
+              cpu: "200m"
+              memory: "512Mi"
+            limits:
+              cpu: "1"
+              memory: "1Gi"
+🔹 Service
+apiVersion: v1
+kind: Service
+metadata:
+  name: product-service
+  namespace: ecommerce
+spec:
+  type: ClusterIP
+  selector:
+    app: product-service
+  ports:
+    - port: 80
+      targetPort: 8082
+🔹 HPA
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: product-hpa
+  namespace: ecommerce
+spec:
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: product-service
+  minReplicas: 3
+  maxReplicas: 30
+  metrics:
+    - type: Resource
+      resource:
+        name: cpu
+        target:
+          type: Utilization
+          averageUtilization: 70
+🧠 5) Spring Boot Config (important)
+spring:
+  data:
+    mongodb:
+      uri: ${MONGO_URI}
+
+  redis:
+    host: ${REDIS_HOST}
+    port: ${REDIS_PORT}
+🚀 6) Caching Strategy (very important)
+@Cacheable(value = "products", key = "#id")
+public Product getProduct(String id) {
+    return repository.findById(id).orElseThrow();
+}
+@CacheEvict(value = "products", key = "#product.id")
+public Product updateProduct(Product product) {
+    return repository.save(product);
+}
+⚠️ 7) Production Improvements (don’t skip later)
+🔥 MongoDB
+Use managed cluster (Atlas)
+Enable replica set + sharding
+Index fields:
+db.products.createIndex({ name: 1 })
+db.products.createIndex({ category: 1 })
+🔥 Redis
+Use cluster mode (sharding)
+Add TTL:
+@Cacheable(value = "products", key = "#id", unless = "#result == null")
+🔥 Product Service
+Use pagination
+Avoid findAll()
+Add search API
+🎯 8) Final System
+
+You now have:
+
+Stateless: Product Service (autoscaled)
+Stateful: MongoDB (replica set)
+Cache: Redis (fast reads)
+🧠 Final Insight
+
+👉 MongoDB = source of truth
+👉 Redis = speed layer
+👉 Kubernetes = scaling layer
+
+Add Pod Anti-Affinity
+affinity:
+  podAntiAffinity:
+    requiredDuringSchedulingIgnoredDuringExecution:
+      - labelSelector:
+          matchExpressions:
+            - key: app
+              operator: In
+              values:
+                - mongodb
+        topologyKey: "kubernetes.io/hostname"
+
+👉 Ensures:
+
+Each Mongo pod runs on different node
+
+application.properties 
+mongodb://mongodb-0.mongodb:27017,mongodb-1.mongodb:27017,mongodb-2.mongodb:27017/productdb?replicaSet=rs0
+
+Still one more missing piece (IMPORTANT)
+
+👉 Pod placement
+
+Without anti-affinity:
+
+All 3 pods could run on same node ❌
+
+👉 Node crash = total DB down
+
+Fix:
+affinity:
+  podAntiAffinity:
+    requiredDuringSchedulingIgnoredDuringExecution:
+      - labelSelector:
+          matchExpressions:
+            - key: app
+              operator: In
+              values:
+                - mongodb
+        topologyKey: "kubernetes.io/hostname"
+
+redis cluster
+Great—now let’s replace your “3 random Redis pods” with a real Redis Cluster and wire it into Spring Boot.
+
+We’ll do this in three parts:
+
+Deploy a proper cluster on Kubernetes
+Understand what it creates (masters/replicas, sharding, failover)
+Configure Spring Boot to use it correctly
+🧠 1) What we’re aiming for
+3 masters + 3 replicas (6 pods total)
+Automatic sharding + failover
+Single logical Redis cluster
+🚀 2) Deploy Redis Cluster (recommended: Helm)
+
+Use a battle-tested chart instead of hand-writing everything.
+
+🔹 Add repo
+helm repo add bitnami https://charts.bitnami.com/bitnami
+helm repo update
+🔹 Install Redis Cluster
+helm install redis-cluster bitnami/redis-cluster \
+  --namespace ecommerce \
+  --create-namespace \
+  --set cluster.nodes=6 \
+  --set cluster.replicas=1 \
+  --set persistence.enabled=true \
+  --set persistence.size=10Gi \
+  --set password=redispass
+🧠 What this creates
+redis-cluster-0 → master
+redis-cluster-1 → master
+redis-cluster-2 → master
+
+redis-cluster-3 → replica of 0
+redis-cluster-4 → replica of 1
+redis-cluster-5 → replica of 2
+
+👉 Total = 6 pods
+👉 Data is sharded across 3 masters
+👉 Replicas provide failover
+
+🔍 3) Verify cluster
+kubectl get pods -n ecommerce
+Check cluster status
+kubectl exec -it redis-cluster-0 -n ecommerce -- redis-cli -a redispass cluster info
+💥 4) Failure scenario (important)
+Master-1 fails ❌
+→ Replica promoted to Master ✅
+→ Cluster continues working
+
+👉 No SPOF
+
+⚙️ 5) Service for Redis Cluster
+
+Helm creates a service like:
+
+redis-cluster-headless
+redis-cluster
+
+You’ll use cluster service
+
+🚀 6) Spring Boot Integration
+🔹 application.yml
+spring:
+  redis:
+    password: redispass
+    timeout: 60000
+
+    cluster:
+      nodes:
+        - redis-cluster-0.redis-cluster-headless.ecommerce.svc.cluster.local:6379
+        - redis-cluster-1.redis-cluster-headless.ecommerce.svc.cluster.local:6379
+        - redis-cluster-2.redis-cluster-headless.ecommerce.svc.cluster.local:6379
+🧠 Why multiple nodes?
+Client connects to cluster → discovers topology → routes automatically
+🚀 7) Redis Configuration in Spring Boot
+🔹 RedisConfig class
+@Configuration
+@EnableCaching
+public class RedisConfig {
+
+    @Bean
+    public RedisCacheConfiguration cacheConfiguration() {
+        return RedisCacheConfiguration.defaultCacheConfig()
+                .entryTtl(Duration.ofMinutes(10))
+                .disableCachingNullValues();
+    }
+}
+🚀 8) Use caching in Product Service
+🔹 Read (cache)
+@Cacheable(value = "products", key = "#id")
+public Product getProduct(String id) {
+    return repository.findById(id).orElseThrow();
+}
+🔹 Update (evict cache)
+@CacheEvict(value = "products", key = "#product.id")
+public Product updateProduct(Product product) {
+    return repository.save(product);
+}
+⚠️ 9) Important production configs
+🔥 TTL (avoid stale data)
+
+Already added:
+
+10 minutes expiry
+🔥 Serialization (important)
+@Bean
+public RedisTemplate<String, Object> redisTemplate(RedisConnectionFactory factory) {
+    RedisTemplate<String, Object> template = new RedisTemplate<>();
+    template.setConnectionFactory(factory);
+    template.setValueSerializer(new GenericJackson2JsonRedisSerializer());
+    return template;
+}
+🔥 Connection pool tuning
+spring:
+  redis:
+    lettuce:
+      pool:
+        max-active: 20
+        max-idle: 10
+        min-idle: 5
+🧠 10) How request flows now
+Cache hit
+API → Product Service → Redis → Response (fast)
+Cache miss
+API → Product Service → MongoDB → Save in Redis → Response
+🎯 11) What you achieved
+Before
+3 Redis pods → no relation ❌
+Now
+Redis Cluster → shared data → failover → no SPOF ✅
+⚠️ 12) Real-world note
+
+For production (large scale):
+
+👉 Use AWS ElastiCache instead of managing cluster manually
+
+Why:
+
+Auto scaling
+Backup
+Monitoring
+Less ops headache
+🧠 Final takeaway
+
+👉 Redis Cluster =
+
+Data sharding
+Replication
+Automatic failover
+
+👉 This removes Redis as a single point of failure.

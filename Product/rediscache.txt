@@ -1,0 +1,101 @@
+Recommended Approach → Use Redis
+
+Why Redis:
+
+Extremely fast (in-memory)
+Distributed (works across microservices)
+Production standard
+📦 1. Add Dependency
+<dependency>
+    <groupId>org.springframework.boot</groupId>
+    <artifactId>spring-boot-starter-data-redis</artifactId>
+</dependency>
+⚙️ 2. application.properties
+spring.data.redis.host=localhost
+spring.data.redis.port=6379
+🔧 3. Enable Caching
+@SpringBootApplication
+@EnableCaching
+public class ProductServiceApplication {
+}
+💡 4. Cache Your Method
+Option A: Cache getAll (simple)
+@Cacheable(value = "products")
+public List<Product> getAll() {
+    return repository.findAll();
+}
+
+👉 First call → DB hit
+👉 Next calls → Redis hit 🚀
+
+Option B (BETTER): Cache Pagination
+@Cacheable(value = "products", key = "#page + '-' + #size")
+public Page<Product> getAllPaginated(int page, int size) {
+    Pageable pageable = PageRequest.of(page, size);
+    return repository.findAll(pageable);
+}
+
+👉 Different pages → different cache entries
+
+🔄 5. Cache Invalidation (CRITICAL ⚠️)
+
+If you don’t handle this → stale data problems.
+
+When product is created/updated/deleted:
+@CacheEvict(value = "products", allEntries = true)
+public Product create(Product product) {
+    return repository.save(product);
+}
+
+Same for:
+
+update()
+delete()
+🧠 Interview-Level Insight (very important)
+
+If interviewer asks:
+
+“What challenges with caching?”
+
+Answer:
+
+Cache invalidation (hard problem)
+Stale data
+Memory usage
+Cache stampede (many requests after expiry)
+⚡ Advanced (Optional but powerful)
+
+👉 Add TTL (time-to-live)
+
+spring.cache.redis.time-to-live=600000
+
+👉 Cache expires after 10 minutes
+
+🚨 Common Mistakes
+
+❌ Caching huge datasets (getAll() blindly)
+❌ Forgetting cache eviction
+❌ Not using keys for pagination
+❌ Using local cache instead of distributed (in microservices)
+
+✅ What YOU should do
+
+Given your current level + goals:
+
+👉 Implement:
+
+Redis caching
+Pagination caching
+Cache eviction
+
+That alone is strong interview material
+
+💡 Next Step (Highly Recommended)
+
+After this, go one level deeper:
+
+👉 Add search + filter + cache combination
+
+cache key = category + price + page
+
+This is exactly what real e-commerce systems do.

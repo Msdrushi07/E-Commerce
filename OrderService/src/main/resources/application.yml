@@ -1,0 +1,61 @@
+spring:
+  kafka:
+    bootstrap-servers: localhost:9092
+
+    consumer:
+      group-id: order-group
+      auto-offset-reset: earliest
+      key-deserializer: org.apache.kafka.common.serialization.StringDeserializer
+      value-deserializer: org.springframework.kafka.support.serializer.JsonDeserializer
+      properties:
+        spring.json.trusted.packages: "*"
+
+    producer:
+      key-serializer: org.apache.kafka.common.serialization.StringSerializer
+      value-serializer: org.springframework.kafka.support.serializer.JsonSerializer
+
+
+
+
+resilience4j:
+
+  retry:
+    instances:
+      productRetry:
+        maxAttempts: 2
+        waitDuration: 500ms
+
+      cartRetry:
+        maxAttempts: 2
+        waitDuration: 500ms
+
+      paymentRetry:
+        maxAttempts: 3
+        waitDuration: 1s
+
+      notificationRetry:
+        maxAttempts: 2
+        waitDuration: 500ms
+
+  circuitbreaker:
+    instances:
+      productCB:
+        slidingWindowSize: 5
+        failureRateThreshold: 50
+        waitDurationInOpenState: 10s
+
+      cartCB:
+        slidingWindowSize: 5
+        failureRateThreshold: 50
+        waitDurationInOpenState: 10s
+
+      paymentCB:
+        slidingWindowSize: 5
+        failureRateThreshold: 50
+        waitDurationInOpenState: 10s
+
+      notificationCB:
+        slidingWindowSize: 5
+        failureRateThreshold: 70
+        waitDurationInOpenState: 5s
+
